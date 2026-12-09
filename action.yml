@@ -1,0 +1,155 @@
+name: Aerodyn
+description: Run aerodyn admission on a pull request, from a pinned aerodyn release.
+inputs:
+  mode:
+    description: "What to run. Valid modes: check, sbom, trace-start, trace-upload. verify mode runs on fix branches only, with base-sha; fix is not available yet."
+    default: check
+  version:
+    description: Exact aerodyn version to install; the default is 0.1.1.
+    default: "0.1.1"
+  image:
+    description: "sbom mode and verify mode: the image your workflow already built (the Action never builds it)."
+  repo-id:
+    description: "sbom mode, verify mode and trace-upload mode: the repository id (a lowercase UUID)."
+  api-url:
+    description: "sbom mode, verify mode and trace-upload mode: required, the service base URL, https (http only to localhost, 127.0.0.1 or [::1]), ending in /v1. check mode: optional, the only URL the token is sent to; empty means no hosted lookup and the token is never sent."
+  workload:
+    description: "sbom mode and verify mode: required workload name (the step fails without it). trace-upload mode: may be left empty."
+  base-sha:
+    description: "verify mode: required, the 40 or 64 character lowercase hex sha of the base commit the verify commands are read from (for a fix branch, the commit it was cut from). Needs fetch-depth: 0."
+  language:
+    description: "trace-start and trace-upload modes: the language of the tests to trace, one of node, python, jvm, dotnet. Use the same value in both steps."
+  deps-json:
+    description: "trace-upload mode with language dotnet: required, the path of the app's .deps.json file."
+  token:
+    description: "check mode: an Aerodyn org token, sent as a Bearer header on batch lookups. Never give it to pull requests from forks."
+runs:
+  using: composite
+  steps:
+    - name: Validate version
+      shell: bash
+      env:
+        AERODYN_VERSION: ${{ inputs.version }}
+        AERODYN_TRACE_PYTHON_DIR: ""
+      run: |
+        [[ "$AERODYN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "version must be exact X.Y.Z" >&2; exit 2; }
+        python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || { echo "python3 >= 3.12 is required" >&2; exit 2; }
+    - name: Check pinned version
+      shell: bash
+      env:
+        AERODYN_VERSION: ${{ inputs.version }}
+      run: |
+        req="$GITHUB_ACTION_PATH/requirements.txt"
+        [[ -f "$req" ]] || { echo "requirements.txt is missing next to action.yml" >&2; exit 2; }
+        [[ "$(grep -c '^aerodyn==' "$req")" == 1 ]] || { echo "requirements.txt must hold exactly one aerodyn== line" >&2; exit 2; }
+        pinned="$(sed -n 's/^aerodyn==\([^ ;\\]*\).*$/\1/p' "$req")"
+        [[ "$pinned" == "$AERODYN_VERSION" ]] || { echo "version $AERODYN_VERSION does not match the pinned aerodyn $pinned; use the version that belongs to this Action commit" >&2; exit 2; }
+    - name: Install aerodyn
+      shell: bash
+      env:
+        AERODYN_TRACE_PYTHON_DIR: ""
+      run: |
+        python3 -m venv "$RUNNER_TEMP/aerodyn-venv"
+        "$RUNNER_TEMP/aerodyn-venv/bin/pip" install --require-hashes --no-deps --only-binary :all: -r "$GITHUB_ACTION_PATH/requirements.txt"
+    - name: Fetch base commit
+      if: inputs.mode != 'sbom' && inputs.mode != 'trace-start' && inputs.mode != 'trace-upload'
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        INPUT_BASE_SHA: ${{ inputs.base-sha }}
+      run: |
+        if [[ "$MODE" == verify ]]; then BASE_SHA="$INPUT_BASE_SHA"; else BASE_SHA="$PR_BASE_SHA"; fi
+        [[ "$BASE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || { echo "::error::the base commit sha must be exactly 40 or 64 lowercase hex characters" >&2; exit 2; }
+        git -C "$GITHUB_WORKSPACE" cat-file -e -- "$BASE_SHA^{commit}" 2>/dev/null || git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin -- "$BASE_SHA"
+    - name: Run check
+      if: inputs.mode != 'sbom' && inputs.mode != 'verify' && inputs.mode != 'trace-start' && inputs.mode != 'trace-upload'
+      shell: bash
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        MODE: ${{ inputs.mode }}
+        AERODYN_TOKEN: ${{ inputs.token }}
+        AERODYN_API_URL: ${{ inputs.api-url }}
+        AERODYN_TRACE_PYTHON_DIR: ""
+      run: |
+        "$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci" --mode "$MODE" --base="$BASE_SHA" --path "$GITHUB_WORKSPACE"
+    - name: Check sbom inputs
+      if: inputs.mode == 'sbom' || inputs.mode == 'verify'
+      shell: bash
+      env:
+        AERODYN_IMAGE: ${{ inputs.image }}
+        AERODYN_REPO_ID: ${{ inputs.repo-id }}
+        AERODYN_API_URL: ${{ inputs.api-url }}
+        AERODYN_TRACE_PYTHON_DIR: ""
+      run: |
+        "$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci" sbom-check
+    - name: Run verify
+      if: inputs.mode == 'verify'
+      shell: bash
+      env:
+        BASE_SHA: ${{ inputs.base-sha }}
+        WORKLOAD: ${{ inputs.workload }}
+        AERODYN_REPO_ID: ${{ inputs.repo-id }}
+        AERODYN_API_URL: ${{ inputs.api-url }}
+        AERODYN_TRACE_PYTHON_DIR: ""
+      run: |
+        "$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci" --mode verify --base="$BASE_SHA" --path "$GITHUB_WORKSPACE" --workload "$WORKLOAD"
+    - name: Install Syft
+      if: inputs.mode == 'sbom' || inputs.mode == 'verify'
+      shell: bash
+      env:
+        SYFT_VERSION: "1.57.2"
+        SYFT_SHA256: "ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
+      run: |
+        dl="$RUNNER_TEMP/syft-download"
+        mkdir -p "$dl" "$RUNNER_TEMP/syft-bin"
+        archive="$dl/syft.tar.gz"
+        curl -sSfL -o "$archive" "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+        echo "${SYFT_SHA256}  ${archive}" | sha256sum -c -
+        tar -xzf "$archive" -C "$RUNNER_TEMP/syft-bin" syft
+    - name: Scan and upload
+      if: inputs.mode == 'sbom' || inputs.mode == 'verify'
+      shell: bash
+      env:
+        AERODYN_IMAGE: ${{ inputs.image }}
+        AERODYN_REPO_ID: ${{ inputs.repo-id }}
+        AERODYN_API_URL: ${{ inputs.api-url }}
+        COMMIT_SHA: ${{ github.sha }}
+        WORKLOAD: ${{ inputs.workload }}
+        AERODYN_TRACE_PYTHON_DIR: ""
+      run: |
+        trap 'rm -rf "$RUNNER_TEMP/syft.json" "$RUNNER_TEMP/sbom-body.json" "$RUNNER_TEMP/syft-download"' EXIT
+        ci="$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci"
+        SYFT_CHECK_FOR_APP_UPDATE=false "$RUNNER_TEMP/syft-bin/syft" scan --from docker,registry "$AERODYN_IMAGE" -o "syft-json=$RUNNER_TEMP/syft.json"
+        size="$(docker image inspect --format '{{.Size}}' "$AERODYN_IMAGE" 2>/dev/null)" || size=""
+        "$ci" sbom-body --syft "$RUNNER_TEMP/syft.json" --repo-id "$AERODYN_REPO_ID" --commit "$COMMIT_SHA" --workload "$WORKLOAD" --image-bytes "$size" > "$RUNNER_TEMP/sbom-body.json"
+        "$ci" sbom-upload --body "$RUNNER_TEMP/sbom-body.json"
+    - name: Start trace
+      if: inputs.mode == 'trace-start'
+      shell: bash
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        AERODYN_TRACE_PYTHON_DIR: ""
+      run: |
+        [[ "$LANGUAGE" =~ ^(node|python|jvm|dotnet)$ ]] || { echo "aerodyn-ci: language is not one of node, python, jvm, dotnet" >&2; exit 2; }
+        dir="$RUNNER_TEMP/aerodyn-trace-$LANGUAGE"
+        lines="$RUNNER_TEMP/aerodyn-trace-env.txt"
+        rm -rf "$dir" "$lines"
+        mkdir -p "$dir"
+        "$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci" "trace-$LANGUAGE-env" --out-dir "$dir" > "$lines" || { code=$?; rm -f "$lines"; exit "$code"; }
+        cat "$lines" >> "$GITHUB_ENV"
+        rm -f "$lines"
+    - name: Upload trace
+      if: inputs.mode == 'trace-upload'
+      shell: bash
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        DEPS_JSON: ${{ inputs.deps-json }}
+        AERODYN_REPO_ID: ${{ inputs.repo-id }}
+        AERODYN_API_URL: ${{ inputs.api-url }}
+        AERODYN_WORKLOAD: ${{ inputs.workload }}
+        AERODYN_TRACE_PYTHON_DIR: ""
+      run: |
+        args=(--language "$LANGUAGE" --phase test --out-dir "$RUNNER_TEMP/aerodyn-trace-$LANGUAGE")
+        [[ -z "$DEPS_JSON" ]] || args+=(--deps-json "$DEPS_JSON")
+        "$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci" trace-upload "${args[@]}"
