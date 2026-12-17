@@ -461,7 +461,7 @@ typing-inspection==0.4.5 \
 uvicorn==0.54.0 ; sys_platform != 'emscripten' \
     --hash=sha256:505bdb0f318731d45f1f712071fc781a8981f6847a31c902c9f5e652d4f67faf \
     --hash=sha256:a2e33cbfaa0306f8e6b0c13e0cb89d7d7a2da3e62b90c66e18c33d9807b28620
-aerodyn==0.1.1 \
-    --hash=sha256:1889fde0d6d941bae47605c15f0a82bd57642fc68d2095c498eb999efa0acff1 \
-    --hash=sha256:194a6faa82c8d3f5aa82a1f3e57d9c89b2f590ab61dd1e5ce9177587ba969f94 \
-    --hash=sha256:b15a4b3812d250f9eb70d19d8a7e132f27ab033a2ca16f7272a348419e6d2665
+aerodyn==0.1.2 \
+    --hash=sha256:5bfd3f6a85ad671321b43cce7eab632c89d8c3d813b7f05ab04b6f7473468b0e \
+    --hash=sha256:ae9e89d49916172339877d8c084fcd78313e75e60f7d80c9bf4a59ad85bc0edc \
+    --hash=sha256:c8c9c08b82cab50c7812197fa06c0892a1c8e0d258aded442238590167f6ce5f

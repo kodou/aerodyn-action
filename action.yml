@@ -2,17 +2,20 @@ name: Aerodyn
 description: Run aerodyn admission on a pull request, from a pinned aerodyn release.
 inputs:
   mode:
-    description: "What to run. Valid modes: check, sbom, trace-start, trace-upload. verify mode runs on fix branches only, with base-sha; fix is not available yet."
+    description: "What to run. Valid modes: check, fix, sbom, trace-start, trace-upload. verify mode runs on fix branches only, with base-sha. fix mode runs the fix rules and, when it may remove a dependency, regenerates the lockfile and uploads the manifest and lockfile to the service (today it finds none and uploads nothing); it never pushes."
     default: check
   version:
-    description: Exact aerodyn version to install; the default is 0.1.1.
-    default: "0.1.1"
+    description: Exact aerodyn version to install; the default is 0.1.2.
+    default: "0.1.2"
   image:
     description: "sbom mode and verify mode: the image your workflow already built (the Action never builds it)."
+  base-image:
+    description: "verify mode: the image your workflow built from base-sha (the Action never builds it). When empty, V1 is not run and the pull request stays a draft."
+    default: ""
   repo-id:
-    description: "sbom mode, verify mode and trace-upload mode: the repository id (a lowercase UUID)."
+    description: "sbom mode, verify mode, fix mode and trace-upload mode: the repository id (a lowercase UUID)."
   api-url:
-    description: "sbom mode, verify mode and trace-upload mode: required, the service base URL, https (http only to localhost, 127.0.0.1 or [::1]), ending in /v1. check mode: optional, the only URL the token is sent to; empty means no hosted lookup and the token is never sent."
+    description: "sbom mode, verify mode, fix mode and trace-upload mode: required, the service base URL, https (http only to localhost, 127.0.0.1 or [::1]), ending in /v1. check mode: optional, the only URL the token is sent to; empty means no hosted lookup and the token is never sent."
   workload:
     description: "sbom mode and verify mode: required workload name (the step fails without it). trace-upload mode: may be left empty."
   base-sha:
@@ -52,7 +55,7 @@ runs:
         python3 -m venv "$RUNNER_TEMP/aerodyn-venv"
         "$RUNNER_TEMP/aerodyn-venv/bin/pip" install --require-hashes --no-deps --only-binary :all: -r "$GITHUB_ACTION_PATH/requirements.txt"
     - name: Fetch base commit
-      if: inputs.mode != 'sbom' && inputs.mode != 'trace-start' && inputs.mode != 'trace-upload'
+      if: inputs.mode != 'sbom' && inputs.mode != 'fix' && inputs.mode != 'trace-start' && inputs.mode != 'trace-upload'
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
@@ -63,7 +66,7 @@ runs:
         [[ "$BASE_SHA" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || { echo "::error::the base commit sha must be exactly 40 or 64 lowercase hex characters" >&2; exit 2; }
         git -C "$GITHUB_WORKSPACE" cat-file -e -- "$BASE_SHA^{commit}" 2>/dev/null || git -C "$GITHUB_WORKSPACE" fetch --no-tags --depth=1 origin -- "$BASE_SHA"
     - name: Run check
-      if: inputs.mode != 'sbom' && inputs.mode != 'verify' && inputs.mode != 'trace-start' && inputs.mode != 'trace-upload'
+      if: inputs.mode != 'sbom' && inputs.mode != 'verify' && inputs.mode != 'fix' && inputs.mode != 'trace-start' && inputs.mode != 'trace-upload'
       shell: bash
       env:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -73,6 +76,15 @@ runs:
         AERODYN_TRACE_PYTHON_DIR: ""
       run: |
         "$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci" --mode "$MODE" --base="$BASE_SHA" --path "$GITHUB_WORKSPACE"
+    - name: Run fix
+      if: inputs.mode == 'fix'
+      shell: bash
+      env:
+        AERODYN_REPO_ID: ${{ inputs.repo-id }}
+        AERODYN_API_URL: ${{ inputs.api-url }}
+        AERODYN_TRACE_PYTHON_DIR: ""
+      run: |
+        "$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci" --mode fix --base="$GITHUB_SHA" --path "$GITHUB_WORKSPACE"
     - name: Check sbom inputs
       if: inputs.mode == 'sbom' || inputs.mode == 'verify'
       shell: bash
@@ -89,11 +101,13 @@ runs:
       env:
         BASE_SHA: ${{ inputs.base-sha }}
         WORKLOAD: ${{ inputs.workload }}
+        AERODYN_IMAGE: ${{ inputs.image }}
+        AERODYN_BASE_IMAGE: ${{ inputs.base-image }}
         AERODYN_REPO_ID: ${{ inputs.repo-id }}
         AERODYN_API_URL: ${{ inputs.api-url }}
         AERODYN_TRACE_PYTHON_DIR: ""
       run: |
-        "$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci" --mode verify --base="$BASE_SHA" --path "$GITHUB_WORKSPACE" --workload "$WORKLOAD"
+        "$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci" --mode verify --base="$BASE_SHA" --path "$GITHUB_WORKSPACE" --workload "$WORKLOAD" --ladder-out "$RUNNER_TEMP/aerodyn-ladder.json"
     - name: Install Syft
       if: inputs.mode == 'sbom' || inputs.mode == 'verify'
       shell: bash
@@ -116,13 +130,16 @@ runs:
         AERODYN_API_URL: ${{ inputs.api-url }}
         COMMIT_SHA: ${{ github.sha }}
         WORKLOAD: ${{ inputs.workload }}
+        MODE: ${{ inputs.mode }}
         AERODYN_TRACE_PYTHON_DIR: ""
       run: |
-        trap 'rm -rf "$RUNNER_TEMP/syft.json" "$RUNNER_TEMP/sbom-body.json" "$RUNNER_TEMP/syft-download"' EXIT
+        trap 'rm -rf "$RUNNER_TEMP/syft.json" "$RUNNER_TEMP/sbom-body.json" "$RUNNER_TEMP/syft-download" "$RUNNER_TEMP/aerodyn-ladder.json"' EXIT
         ci="$RUNNER_TEMP/aerodyn-venv/bin/aerodyn-ci"
         SYFT_CHECK_FOR_APP_UPDATE=false "$RUNNER_TEMP/syft-bin/syft" scan --from docker,registry "$AERODYN_IMAGE" -o "syft-json=$RUNNER_TEMP/syft.json"
         size="$(docker image inspect --format '{{.Size}}' "$AERODYN_IMAGE" 2>/dev/null)" || size=""
-        "$ci" sbom-body --syft "$RUNNER_TEMP/syft.json" --repo-id "$AERODYN_REPO_ID" --commit "$COMMIT_SHA" --workload "$WORKLOAD" --image-bytes "$size" > "$RUNNER_TEMP/sbom-body.json"
+        ladder=()
+        if [ "$MODE" = verify ]; then ladder=(--ladder "$RUNNER_TEMP/aerodyn-ladder.json"); fi
+        "$ci" sbom-body --syft "$RUNNER_TEMP/syft.json" --repo-id "$AERODYN_REPO_ID" --commit "$COMMIT_SHA" --workload "$WORKLOAD" --image-bytes "$size" "${ladder[@]}" > "$RUNNER_TEMP/sbom-body.json"
         "$ci" sbom-upload --body "$RUNNER_TEMP/sbom-body.json"
     - name: Start trace
       if: inputs.mode == 'trace-start'
